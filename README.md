@@ -25,6 +25,11 @@ A terminal UI for Apache Kafka, inspired by lazygit and lazydocker. Quickly brow
 
 ### Consumer
 - Real-time message consumption with auto-scroll
+- **Message Detail View**: Press `enter` on any message for full-screen view
+  - JSON syntax highlighting with color-coded keys, strings, numbers, booleans
+  - Scroll through large messages with `J`/`K`
+  - Navigate between messages with `j`/`k`
+  - Copy message value with `y`
 - **Filtering**: Search messages by key, value, or headers
   - `key:search` - Filter by message key
   - `value:search` - Filter by message value
@@ -121,6 +126,7 @@ lazy-kafka
 #### Consumer
 | Key | Action |
 |-----|--------|
+| `enter` | Open message detail view |
 | `p` | Pause/Resume |
 | `s` | Toggle auto-scroll |
 | `c` | Clear messages |
@@ -128,6 +134,14 @@ lazy-kafka
 | `y` | Copy last message |
 | `g` | Go to top |
 | `G` | Go to bottom |
+
+#### Message Detail View
+| Key | Action |
+|-----|--------|
+| `j` / `k` | Previous / Next message |
+| `J` / `K` | Scroll down / up within message |
+| `y` | Copy message value |
+| `esc` | Return to message list |
 
 #### Topics
 | Key | Action |

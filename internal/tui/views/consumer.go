@@ -58,6 +58,7 @@ type consumerState int
 const (
 	stateSetup consumerState = iota
 	stateConsuming
+	stateDetail // viewing a single message in detail
 )
 
 type offsetOption int
@@ -92,9 +93,11 @@ type ConsumerView struct {
 	errChan          <-chan error
 	width            int
 	height           int
-	scrollOffset int
-	offsetOption offsetOption
-	focusIndex   int // 0=group, 1=offset, 2=start button
+	scrollOffset     int
+	offsetOption     offsetOption
+	focusIndex       int // 0=group, 1=offset, 2=start button
+	cursorIdx        int // cursor index into filtered messages (list and detail view)
+	detailScroll     int // scroll offset within detail view
 }
 
 // NewConsumerView creates a new consumer view
@@ -208,9 +211,21 @@ func (v ConsumerView) Update(msg tea.Msg) (ConsumerView, tea.Cmd) {
 		v.state = stateSetup
 		return v, nil
 
+	case tea.MouseMsg:
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			return v.scrollViewport(-3)
+		case tea.MouseButtonWheelDown:
+			return v.scrollViewport(3)
+		}
+		return v, nil
+
 	case tea.KeyMsg:
 		if v.state == stateSetup {
 			return v.updateSetup(msg)
+		}
+		if v.state == stateDetail {
+			return v.updateDetail(msg)
 		}
 		return v.updateConsuming(msg)
 	}
@@ -223,26 +238,30 @@ func (v *ConsumerView) pollMessages() {
 		return
 	}
 
-	// Non-blocking poll - drain all available messages
+	added := false
 	for {
 		select {
 		case msg, ok := <-v.msgChan:
 			if !ok {
-				return
+				goto done
 			}
 			v.messages = append(v.messages, msg)
 			if len(v.messages) > 1000 {
 				v.messages = v.messages[len(v.messages)-1000:]
 			}
+			added = true
 		case err, ok := <-v.errChan:
 			if ok && err != nil {
 				v.err = err
 			}
-			return
+			goto done
 		default:
-			// No more messages available
-			return
+			goto done
 		}
+	}
+done:
+	if added && v.autoScroll {
+		v.scrollToBottom()
 	}
 }
 
@@ -254,6 +273,82 @@ func (v *ConsumerView) scrollToBottom() {
 	} else {
 		v.scrollOffset = 0
 	}
+	filtered := v.getFilteredMessages()
+	if len(filtered) > 0 {
+		v.cursorIdx = len(filtered) - 1
+	}
+}
+
+// ensureSelectedVisible scrolls so the cursor message is within the visible area.
+func (v *ConsumerView) ensureSelectedVisible() {
+	filtered := v.getFilteredMessages()
+	if len(filtered) == 0 || v.cursorIdx >= len(filtered) {
+		return
+	}
+	// Find the start line of the cursor message.
+	startLine := 0
+	for i := 0; i < v.cursorIdx; i++ {
+		startLine += v.countMessageLines(filtered[i])
+	}
+	endLine := startLine + v.countMessageLines(filtered[v.cursorIdx])
+
+	visibleLines := v.getVisibleLineCount()
+	if startLine < v.scrollOffset {
+		v.scrollOffset = startLine
+	}
+	if endLine > v.scrollOffset+visibleLines {
+		v.scrollOffset = endLine - visibleLines
+	}
+}
+
+// scrollViewport moves the viewport by delta lines, used for mouse wheel and trackpad.
+// In list view it also moves the cursor to the topmost visible message.
+// In detail view it scrolls the message content.
+func (v ConsumerView) scrollViewport(delta int) (ConsumerView, tea.Cmd) {
+	if v.state == stateDetail {
+		v.detailScroll += delta
+		if v.detailScroll < 0 {
+			v.detailScroll = 0
+		}
+		return v, nil
+	}
+	if v.state != stateConsuming {
+		return v, nil
+	}
+	v.autoScroll = false
+	visibleLines := v.getVisibleLineCount()
+	totalLines := v.getTotalContentLines()
+	maxScroll := totalLines - visibleLines
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	v.scrollOffset += delta
+	if v.scrollOffset < 0 {
+		v.scrollOffset = 0
+	}
+	if v.scrollOffset > maxScroll {
+		v.scrollOffset = maxScroll
+	}
+	// Snap cursor to the topmost message visible in the new viewport position.
+	v.cursorIdx = v.msgIndexAtLine(v.scrollOffset)
+	return v, nil
+}
+
+// msgIndexAtLine returns the index of the message that contains the given line.
+func (v ConsumerView) msgIndexAtLine(line int) int {
+	filtered := v.getFilteredMessages()
+	current := 0
+	for i, msg := range filtered {
+		lines := v.countMessageLines(msg)
+		if current+lines > line {
+			return i
+		}
+		current += lines
+	}
+	if len(filtered) > 0 {
+		return len(filtered) - 1
+	}
+	return 0
 }
 
 func (v ConsumerView) tick() tea.Cmd {
@@ -325,6 +420,8 @@ func (v ConsumerView) updateConsuming(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 		maxScroll = 0
 	}
 
+	filtered := v.getFilteredMessages()
+
 	switch {
 	case msg.String() == "/":
 		v.filtering = true
@@ -342,28 +439,42 @@ func (v ConsumerView) updateConsuming(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 	case msg.String() == "c":
 		v.messages = []kafka.ConsumedMessage{}
 		v.scrollOffset = 0
+		v.cursorIdx = 0
 		return v, nil
 	case msg.String() == "e":
 		return v, v.exportMessages()
 	case msg.String() == "y":
 		return v.copyLastMessage()
+	case key.Matches(msg, v.keys.Enter):
+		if len(filtered) > 0 {
+			v.detailScroll = 0
+			v.state = stateDetail
+		}
+		return v, nil
 	case msg.String() == "k", msg.String() == "up":
 		v.autoScroll = false
-		if v.scrollOffset > 0 {
-			v.scrollOffset--
+		if v.cursorIdx > 0 {
+			v.cursorIdx--
+			v.ensureSelectedVisible()
 		}
 		return v, nil
 	case msg.String() == "j", msg.String() == "down":
 		v.autoScroll = false
-		if v.scrollOffset < maxScroll {
-			v.scrollOffset++
+		if v.cursorIdx < len(filtered)-1 {
+			v.cursorIdx++
+			v.ensureSelectedVisible()
 		}
 		return v, nil
 	case msg.String() == "g":
 		v.autoScroll = false
+		v.cursorIdx = 0
 		v.scrollOffset = 0
 		return v, nil
 	case msg.String() == "G":
+		v.autoScroll = false
+		if len(filtered) > 0 {
+			v.cursorIdx = len(filtered) - 1
+		}
 		v.scrollToBottom()
 		return v, nil
 	case msg.String() == "pgup":
@@ -372,6 +483,7 @@ func (v ConsumerView) updateConsuming(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 		if v.scrollOffset < 0 {
 			v.scrollOffset = 0
 		}
+		v.cursorIdx = v.msgIndexAtLine(v.scrollOffset)
 		return v, nil
 	case msg.String() == "pgdown":
 		v.autoScroll = false
@@ -379,6 +491,7 @@ func (v ConsumerView) updateConsuming(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 		if v.scrollOffset > maxScroll {
 			v.scrollOffset = maxScroll
 		}
+		v.cursorIdx = v.msgIndexAtLine(v.scrollOffset)
 		return v, nil
 	case key.Matches(msg, v.keys.Esc), msg.String() == "q":
 		return v, v.stopConsuming()
@@ -398,6 +511,7 @@ func (v ConsumerView) updateFiltering(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 		v.filterInput.SetValue("")
 		v.filterInput.Blur()
 		v.scrollOffset = 0
+		v.cursorIdx = 0
 		return v, nil
 	case key.Matches(msg, v.keys.Enter):
 		// Keep filter and exit filter mode
@@ -405,6 +519,7 @@ func (v ConsumerView) updateFiltering(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 		v.filterQuery = v.filterInput.Value()
 		v.filterInput.Blur()
 		v.scrollOffset = 0
+		v.cursorIdx = 0
 		return v, nil
 	}
 
@@ -412,7 +527,77 @@ func (v ConsumerView) updateFiltering(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
 	// Live filter as user types
 	v.filterQuery = v.filterInput.Value()
 	v.scrollOffset = 0
+	v.cursorIdx = 0
 	return v, cmd
+}
+
+func (v ConsumerView) updateDetail(msg tea.KeyMsg) (ConsumerView, tea.Cmd) {
+	filtered := v.getFilteredMessages()
+
+	switch {
+	case key.Matches(msg, v.keys.Esc), msg.String() == "q":
+		// Return to consuming view; keep cursorIdx so list highlights same message
+		v.state = stateConsuming
+		v.detailScroll = 0
+		v.ensureSelectedVisible()
+		return v, nil
+	case msg.String() == "j", msg.String() == "down":
+		// Next message
+		if v.cursorIdx < len(filtered)-1 {
+			v.cursorIdx++
+			v.detailScroll = 0
+		}
+		return v, nil
+	case msg.String() == "k", msg.String() == "up":
+		// Previous message
+		if v.cursorIdx > 0 {
+			v.cursorIdx--
+			v.detailScroll = 0
+		}
+		return v, nil
+	case msg.String() == "J": // Shift+J to scroll down within message
+		v.detailScroll++
+		return v, nil
+	case msg.String() == "K": // Shift+K to scroll up within message
+		if v.detailScroll > 0 {
+			v.detailScroll--
+		}
+		return v, nil
+	case msg.String() == "y":
+		// Copy current message
+		if v.cursorIdx < len(filtered) {
+			msg := filtered[v.cursorIdx]
+			var value string
+			var prettyJSON bytes.Buffer
+			if err := json.Indent(&prettyJSON, []byte(msg.Value), "", "  "); err == nil {
+				value = prettyJSON.String()
+			} else {
+				value = msg.Value
+			}
+			if err := common.CopyToClipboard(value); err != nil {
+				v.copyStatus = fmt.Sprintf("Copy failed: %v", err)
+			} else {
+				v.copyStatus = "Copied message value to clipboard"
+			}
+			return v, tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+				return clearCopyStatusMsg{}
+			})
+		}
+		return v, nil
+	case msg.String() == "g":
+		// First message
+		v.cursorIdx = 0
+		v.detailScroll = 0
+		return v, nil
+	case msg.String() == "G":
+		// Last message
+		if len(filtered) > 0 {
+			v.cursorIdx = len(filtered) - 1
+			v.detailScroll = 0
+		}
+		return v, nil
+	}
+	return v, nil
 }
 
 func (v ConsumerView) matchesFilter(msg kafka.ConsumedMessage) bool {
@@ -654,6 +839,9 @@ func (v ConsumerView) View() string {
 	if v.state == stateSetup {
 		return v.renderSetup()
 	}
+	if v.state == stateDetail {
+		return v.renderDetail()
+	}
 	return v.renderConsuming()
 }
 
@@ -742,9 +930,7 @@ func (v ConsumerView) countMessageLines(msg kafka.ConsumedMessage) int {
 		lines += len(msg.Headers)
 	}
 
-	lines++ // "Value:" line
-
-	// Count value lines
+	// Count value lines (no label prefix in formatMessage, just the content)
 	value := msg.Value
 	var prettyJSON bytes.Buffer
 	if err := json.Indent(&prettyJSON, []byte(value), "", "  "); err == nil {
@@ -811,7 +997,7 @@ func (v ConsumerView) renderConsuming() string {
 	output[lineIdx] = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(strings.Repeat("─", width))
 
 	// Footer (last line) - show status or help
-	footerText := " /:filter | e:export | y:copy | p:pause | s:scroll | c:clear | j/k:up/down | q:stop"
+	footerText := " enter:detail | /:filter | e:export | y:copy | p:pause | c:clear | j/k:scroll | q:stop"
 	if v.exportStatus != "" {
 		footerText = " " + v.exportStatus
 	} else if v.copyStatus != "" {
@@ -826,8 +1012,14 @@ func (v ConsumerView) renderConsuming() string {
 		contentHeight = 1
 	}
 
+	// Compute which message to highlight (follow tail when auto-scrolling)
+	effectiveSelectedIdx := v.cursorIdx
+	if v.autoScroll && len(filteredMsgs) > 0 {
+		effectiveSelectedIdx = len(filteredMsgs) - 1
+	}
+
 	// Get all message lines
-	allContent := v.renderMessages()
+	allContent := v.renderMessages(effectiveSelectedIdx)
 	contentLines := strings.Split(allContent, "\n")
 
 	// Remove trailing empty lines
@@ -869,7 +1061,7 @@ func (v ConsumerView) renderConsuming() string {
 	return strings.Join(output, "\n")
 }
 
-func (v ConsumerView) renderMessages() string {
+func (v ConsumerView) renderMessages(selectedIdx int) string {
 	filtered := v.getFilteredMessages()
 	if len(filtered) == 0 {
 		if v.filterQuery != "" && len(v.messages) > 0 {
@@ -879,17 +1071,22 @@ func (v ConsumerView) renderMessages() string {
 	}
 
 	var s strings.Builder
-	for _, msg := range filtered {
-		s.WriteString(v.formatMessage(msg))
+	for i, msg := range filtered {
+		s.WriteString(v.formatMessage(msg, i == selectedIdx))
 	}
 	return s.String()
 }
 
-func (v ConsumerView) formatMessage(msg kafka.ConsumedMessage) string {
+func (v ConsumerView) formatMessage(msg kafka.ConsumedMessage, selected bool) string {
 	var s strings.Builder
 
-	// Separator line
-	s.WriteString(strings.Repeat("─", 60) + "\n")
+	// Separator line - bright with arrow when selected
+	if selected {
+		sep := lipgloss.NewStyle().Foreground(lipgloss.Color("86")).Bold(true).Render("▶ " + strings.Repeat("─", 58))
+		s.WriteString(sep + "\n")
+	} else {
+		s.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(strings.Repeat("─", 60)) + "\n")
+	}
 
 	// Key and metadata on one line
 	keyStr := "(null)"
@@ -902,7 +1099,11 @@ func (v ConsumerView) formatMessage(msg kafka.ConsumedMessage) string {
 		msg.Offset,
 		msg.Timestamp.Format("15:04:05"),
 	)
-	s.WriteString(v.styles.MessageMeta.Render(meta) + "\n")
+	if selected {
+		s.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("86")).Bold(true).Render(meta) + "\n")
+	} else {
+		s.WriteString(v.styles.MessageMeta.Render(meta) + "\n")
+	}
 
 	// Headers if present
 	if len(msg.Headers) > 0 {
@@ -912,14 +1113,109 @@ func (v ConsumerView) formatMessage(msg kafka.ConsumedMessage) string {
 		}
 	}
 
-	// Value - try to pretty print JSON
-	value := msg.Value
-	var prettyJSON bytes.Buffer
-	if err := json.Indent(&prettyJSON, []byte(value), "", "  "); err == nil {
-		s.WriteString(prettyJSON.String() + "\n")
-	} else {
-		s.WriteString(value + "\n")
-	}
+	// Value - with syntax highlighting for JSON
+	s.WriteString(common.FormatJSONValue(msg.Value) + "\n")
 
 	return s.String()
+}
+
+func (v ConsumerView) renderDetail() string {
+	filtered := v.getFilteredMessages()
+	if len(filtered) == 0 || v.cursorIdx >= len(filtered) {
+		return "No message selected"
+	}
+
+	msg := filtered[v.cursorIdx]
+	width := v.width
+	if width < 40 {
+		width = 80
+	}
+	height := v.height
+	if height < 10 {
+		height = 24
+	}
+
+	output := make([]string, height)
+
+	// Header
+	headerText := fmt.Sprintf(" MESSAGE DETAIL | %d/%d | P:%d O:%d",
+		v.cursorIdx+1, len(filtered), msg.Partition, msg.Offset)
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	output[0] = headerStyle.Render(headerText)
+
+	// Separator
+	output[1] = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(strings.Repeat("─", width))
+
+	// Footer
+	footerText := " j/k:prev/next msg | J/K:scroll | y:copy | g/G:first/last | esc:back"
+	if v.copyStatus != "" {
+		footerText = " " + v.copyStatus
+	}
+	output[height-1] = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(footerText)
+
+	// Content area
+	contentHeight := height - 3
+	var content strings.Builder
+
+	// Key section
+	keyStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252"))
+
+	content.WriteString(labelStyle.Render("Key: "))
+	if msg.Key != "" {
+		content.WriteString(keyStyle.Render(msg.Key))
+	} else {
+		content.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("(null)"))
+	}
+	content.WriteString("\n\n")
+
+	// Metadata section
+	content.WriteString(labelStyle.Render("Partition: "))
+	content.WriteString(fmt.Sprintf("%d", msg.Partition))
+	content.WriteString("  ")
+	content.WriteString(labelStyle.Render("Offset: "))
+	content.WriteString(fmt.Sprintf("%d", msg.Offset))
+	content.WriteString("\n")
+	content.WriteString(labelStyle.Render("Timestamp: "))
+	content.WriteString(msg.Timestamp.Format("2006-01-02 15:04:05.000 MST"))
+	content.WriteString("\n\n")
+
+	// Headers section
+	if len(msg.Headers) > 0 {
+		content.WriteString(labelStyle.Render("Headers:"))
+		content.WriteString("\n")
+		for _, h := range msg.Headers {
+			content.WriteString(fmt.Sprintf("  %s: %s\n",
+				lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Render(h.Key),
+				lipgloss.NewStyle().Foreground(lipgloss.Color("114")).Render(h.Value)))
+		}
+		content.WriteString("\n")
+	}
+
+	// Value section with syntax highlighting
+	content.WriteString(labelStyle.Render("Value:"))
+	content.WriteString("\n")
+	content.WriteString(common.SyntaxHighlightJSON(msg.Value))
+
+	// Split content into lines and apply scroll
+	contentLines := strings.Split(content.String(), "\n")
+	scrollPos := v.detailScroll
+	maxScroll := len(contentLines) - contentHeight
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if scrollPos > maxScroll {
+		scrollPos = maxScroll
+	}
+
+	for i := 0; i < contentHeight; i++ {
+		srcIdx := scrollPos + i
+		if srcIdx >= 0 && srcIdx < len(contentLines) {
+			output[2+i] = contentLines[srcIdx]
+		} else {
+			output[2+i] = ""
+		}
+	}
+
+	return strings.Join(output, "\n")
 }

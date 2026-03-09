@@ -430,13 +430,20 @@ func (m Model) renderHelp() string {
 
 	// Consumer
 	s.WriteString(sectionStyle.Render("Consumer") + "\n")
+	s.WriteString(keyStyle.Render("  enter    ") + descStyle.Render("Open message detail view") + "\n")
 	s.WriteString(keyStyle.Render("  p        ") + descStyle.Render("Pause/Resume consuming") + "\n")
-	s.WriteString(keyStyle.Render("  s        ") + descStyle.Render("Toggle auto-scroll") + "\n")
 	s.WriteString(keyStyle.Render("  c        ") + descStyle.Render("Clear messages") + "\n")
 	s.WriteString(keyStyle.Render("  e        ") + descStyle.Render("Export messages to JSONL") + "\n")
 	s.WriteString(keyStyle.Render("  y        ") + descStyle.Render("Copy last message to clipboard") + "\n")
 	s.WriteString(keyStyle.Render("  g        ") + descStyle.Render("Go to top") + "\n")
 	s.WriteString(keyStyle.Render("  G        ") + descStyle.Render("Go to bottom") + "\n")
+
+	// Message Detail View
+	s.WriteString(sectionStyle.Render("Message Detail View") + "\n")
+	s.WriteString(keyStyle.Render("  j/k      ") + descStyle.Render("Previous/Next message") + "\n")
+	s.WriteString(keyStyle.Render("  J/K      ") + descStyle.Render("Scroll within message") + "\n")
+	s.WriteString(keyStyle.Render("  y        ") + descStyle.Render("Copy message to clipboard") + "\n")
+	s.WriteString(keyStyle.Render("  esc      ") + descStyle.Render("Return to message list") + "\n")
 
 	// Template Variables
 	s.WriteString(sectionStyle.Render("Template Variables (Producer)") + "\n")
